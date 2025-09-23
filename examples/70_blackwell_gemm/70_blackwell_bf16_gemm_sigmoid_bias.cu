@@ -1,5 +1,6 @@
 #include <iostream>
 #include <math.h>
+#include <limits>
 #include "cutlass/cutlass.h"
 #include "cute/tensor.hpp"
 #include "cutlass/tensor_ref.h"
@@ -48,6 +49,8 @@ using Tile_128_256_128 = Shape<_128,_256,_128>;
 using Tile_128_128_256 = Shape<_128,_128,_256>;
 using Tile_128_256_256 = Shape<_128,_256,_256>;
 using Tile_64_256_128 = Shape<_64,_256,_128>;
+using Tile_64_128_128 = Shape<_64,_128,_128>;
+using Tile_64_128_256 = Shape<_64,_128,_256>;
 using Cluster_1x1x1 = Shape<_1,_1,_1>;
 using Cluster_1x2x1 = Shape<_1,_2,_1>;
 using Cluster_2x1x1 = Shape<_2,_1,_1>;
@@ -78,7 +81,7 @@ struct BuildGemm {
     ElementB, LayoutB, AlignmentB,
     ElementAccumulator,
     MShape, CShape,
-    cutlass::gemm::collective::StageCount<2>,
+    cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(sizeof(typename CollectiveEpilogue::SharedStorage))>,
     cutlass::gemm::collective::KernelScheduleAuto>::CollectiveOp;
   using GemmKernel = cutlass::gemm::kernel::GemmUniversal<Shape<int,int,int,int>, CollectiveMainloop, CollectiveEpilogue, void>;
   using Gemm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
@@ -100,6 +103,7 @@ cutlass::DeviceAllocation<ElementC> block_C;
 cutlass::DeviceAllocation<ElementD> block_D;
 cutlass::DeviceAllocation<ElementD> block_bias;
 cutlass::DeviceAllocation<ElementD> block_bias0;
+double last_runtime_ms = std::numeric_limits<double>::infinity();
 
 struct Options {
   bool help;
@@ -162,12 +166,7 @@ void initialize(const Options &options) {
   initialize_block(block_B, seed + 2022);
   initialize_block(block_bias, seed + 2020);
   CUDA_CHECK(cudaMemset(block_bias0.get(), 0, options.n * sizeof(ElementD)));
-  int total = options.m * options.n;
-  dim3 block(256);
-  dim3 grid((total + block.x - 1)/ block.x);
-  col_bias_to_matrix<<<grid, block>>>(block_C.get(), block_bias.get(), options.m, options.n);
-  CUDA_CHECK(cudaGetLastError());
-  CUDA_CHECK(cudaDeviceSynchronize());
+
 }
 template <typename GemmT>
 typename GemmT::Arguments args_from_options(const Options &options) {
@@ -176,8 +175,8 @@ typename GemmT::Arguments args_from_options(const Options &options) {
   using EpilogueArgsT = typename FusionCallbacksT::Arguments;
   EpilogueArgsT epi{};
   epi.alpha = ElementAccumulator(1.f);
-  epi.beta = ElementAccumulator(1.f);
-  epi.bias_ptr = block_bias0.get();
+  epi.beta = ElementAccumulator(0.f);
+  epi.bias_ptr = block_bias.get();
   using StrideAT = typename GemmT::GemmKernel::StrideA;
   using StrideBT = typename GemmT::GemmKernel::StrideB;
   using StrideCT = typename GemmT::GemmKernel::StrideC;
@@ -205,7 +204,7 @@ int run(Options &options) {
   cutlass::device_memory::allocation<uint8_t> workspace(workspace_size);
   auto status = gemm.can_implement(arguments);
   if (status != cutlass::Status::kSuccess) {
-    std::cout << "Skip because of can_implement failed with error " << (int32_t)status << std::endl;
+    last_runtime_ms = std::numeric_limits<double>::infinity();
     return 0;
   }
   CUTLASS_CHECK(gemm.initialize(arguments, workspace.get()));
@@ -213,16 +212,14 @@ int run(Options &options) {
   if (options.iterations > 0) {
     GpuTimer timer; timer.start();
     for (int iter = 0; iter < options.iterations; ++iter) {
-      CUTLASS_CHECK(gemm.initialize(arguments, workspace.get()));
       CUTLASS_CHECK(gemm.run());
     }
     timer.stop();
     float elapsed_ms = timer.elapsed_millis();
     double avg_runtime_ms = double(elapsed_ms) / double(options.iterations);
-    double gflops = options.gflops(avg_runtime_ms / 1000.0);
-    std::cout << "Problem Size: " << options.m << 'x' << options.n << 'x' << options.k << "\n";
-    std::cout << "Avg runtime: " << avg_runtime_ms << " ms\n";
-    std::cout << "GFLOPS: " << gflops << "\n";
+    last_runtime_ms = avg_runtime_ms;
+  } else {
+    last_runtime_ms = std::numeric_limits<double>::infinity();
   }
   return 0;
 }
@@ -234,30 +231,36 @@ int run_one(Options &options) {
 
 using RunnerFn = int(*)(Options&);
 
-constexpr int CONFIG_COUNT = 10;
+constexpr int CONFIG_COUNT = 13;
 static RunnerFn configs[CONFIG_COUNT] = {
   &run_one<Tile_64_256_128,   Cluster_1x1x1>,
+  &run_one<Tile_64_256_128,   Cluster_1x2x1>,
+  &run_one<Tile_64_256_128,   Cluster_2x1x1>,
   &run_one<Tile_128_64_128,   Cluster_1x1x1>,
   &run_one<Tile_128_64_128,   Cluster_1x2x1>,
   &run_one<Tile_128_64_128,   Cluster_2x1x1>,
   &run_one<Tile_128_64_128,   Cluster_2x2x1>,
-  &run_one<Tile_128_64_128,   Cluster_1x4x1>,
   &run_one<Tile_128_256_128,  Cluster_2x1x1>,
   &run_one<Tile_128_256_128,  Cluster_2x2x1>,
   &run_one<Tile_128_128_256,  Cluster_2x1x1>,
   &run_one<Tile_128_128_256,  Cluster_2x2x1>,
+  &run_one<Tile_64_128_256,   Cluster_2x2x1>,
+  &run_one<Tile_64_128_128,   Cluster_2x2x1>,
 };
 static const char* config_names[CONFIG_COUNT] = {
   "CTA(64,256,128) x CL(1,1,1)",
+  "CTA(64,256,128) x CL(1,2,1)",
+  "CTA(64,256,128) x CL(2,1,1)",
   "CTA(128,64,128) x CL(1,1,1)",
   "CTA(128,64,128) x CL(1,2,1)",
   "CTA(128,64,128) x CL(2,1,1)",
   "CTA(128,64,128) x CL(2,2,1)",
-  "CTA(128,64,128) x CL(1,4,1)",
   "CTA(128,256,128) x CL(2,1,1)",
   "CTA(128,256,128) x CL(2,2,1)",
   "CTA(128,128,256) x CL(2,1,1)",
   "CTA(128,128,256) x CL(2,2,1)",
+  "CTA(64,128,256) x CL(2,2,1)",
+  "CTA(64,128,128) x CL(2,2,1)",
 };
 
 int main(int argc, char const **args) {
@@ -265,9 +268,22 @@ int main(int argc, char const **args) {
   cudaDeviceProp props; int current_device_id; CUDA_CHECK(cudaGetDevice(&current_device_id)); CUDA_CHECK(cudaGetDeviceProperties(&props, current_device_id));
   if (props.major != 10 || props.minor != 0) { return 0; }
   Options options; options.parse(argc, args); if (options.help) { options.print_usage(std::cout) << std::endl; return 0; }
-  for (int i = 0; i < CONFIG_COUNT; ++i) {
-    std::cout << "Config: " << config_names[i] << std::endl;
-    configs[i](options);
+  int m_values[] = {1,2,4,8,16,32,64,128,256,512,1024};
+  int m_count = int(sizeof(m_values)/sizeof(m_values[0]));
+  for (int mi = 0; mi < m_count; ++mi) {
+    options.m = m_values[mi];
+    double best_ms = std::numeric_limits<double>::infinity();
+    int best_idx = -1;
+    for (int i = 0; i < CONFIG_COUNT; ++i) {
+      configs[i](options);
+      if (last_runtime_ms < best_ms) {
+        best_ms = last_runtime_ms;
+        best_idx = i;
+      }
+    }
+    if (best_idx >= 0) {
+      std::cout << options.m << "x" << options.n << "x" << options.k << " " << config_names[best_idx] << " " << std::fixed << std::setprecision(3) << best_ms << " ms" << std::endl;
+    }
   }
   return 0;
 }
